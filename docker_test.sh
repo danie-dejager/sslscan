@@ -80,6 +80,8 @@ function run_tests {
     run_test_18 "0"
     run_test_19 "0"
     #run_test_20 "0"  # Unique GnuTLS algorithms that sslscan does not currently detect.  Disabled until they are implemented.
+    run_test_21 "0"
+    run_test_22 "0"
 }
 
 
@@ -201,6 +203,17 @@ function run_test_19 {
 function run_test_20 {
     run_test $1 '20' "/gnutls-3.8.9/gnutls-serv -p 443 --x509certfile=/etc/ssl/cert_ecdsa_prime256v1.crt --x509keyfile=/etc/ssl/key_ecdsa_prime256v1.pem --priority=NORMAL:+GOST28147-TC26Z-CFB:+GOST28147-CPA-CFB:+GOST28147-CPB-CFB:+GOST28147-CPC-CFB:+GOST28147-CPD-CFB:+AES-128-XTS:+AES-256-XTS:+AES-128-SIV:+AES-256-SIV:+AES-128-SIV-GCM:+AES-256-SIV-GCM:+GOST28147-TC26Z-CNT:+MAGMA-CTR-ACPKM:+KUZNYECHIK-CTR-ACPKM:+GOSTR341194:+STREEBOG-256:+STREEBOG-512:+VKO-GOST-12:+RSA-EXPORT:+GROUP-GC256B:+GROUP-GC512A:+SIGN-ECDSA-SHA3-224:+SIGN-ECDSA-SHA3-256:+SIGN-ECDSA-SHA3-384:+SIGN-ECDSA-SHA3-512:+SIGN-RSA-SHA3-224:+SIGN-RSA-SHA3-256:+SIGN-RSA-SHA3-384:+SIGN-RSA-SHA3-512:+SIGN-DSA-SHA3-224:+SIGN-DSA-SHA3-256:+SIGN-DSA-SHA3-384:+SIGN-DSA-SHA3-512:+SIGN-RSA-RAW:+SIGN-GOSTR341012-512:+SIGN-GOSTR341012-256:+SIGN-GOSTR341001:+SIGN-DSA-SHA384:+SIGN-DSA-SHA512" ""
 }
+
+# OpenSSL v3.5.0 with only pure MLKEM groups
+function run_test_21 {
+    run_test $1 '21' "/openssl_v3.5.0/openssl s_server -accept 443 -groups MLKEM768:MLKEM1024 -cert /etc/ssl/cert_2048.crt -key /etc/ssl/key_2048.pem" ""
+}
+
+# wolfSSL 5.9.2 
+function run_test_22 {
+    run_test $1 '22' "env -C /wolfssl_v5.9.2 LD_LIBRARY_PATH=/wolfssl_v5.9.2/src/.libs/ examples/server/server -p 443 -b -x -i -v 4 --pqc X25519MLKEM768" ""
+}
+
 
 
 # Run a test.  Set the first argument to '1' to enable test debugging.  Second argument is the test number to run.  Third argument is the executable and its args to be run inside the container.

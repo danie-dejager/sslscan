@@ -160,6 +160,17 @@ SSL_CTX *new_CTX(const SSL_METHOD *method) {
   SSL_CTX_set_security_level(ret, 0);
   SSL_CTX_set_security_callback(ret, security_callback_allow_all);
   SSL_CTX_set_quiet_shutdown(ret, 1);
+
+  /* Advertise pure ML-KEM and SecP hybrids as well as classical groups so
+   * OpenSSL-backed handshakes work against servers that do not offer X25519
+   * (see issue #352, and the pure-MLKEM gap noted in #331). */
+  SSL_CTX_set1_groups_list(ret,
+        "X25519MLKEM768:"
+        "SecP256r1MLKEM768:SecP384r1MLKEM1024:"
+        "MLKEM768:MLKEM1024:MLKEM512:"
+        "x25519:secp256r1:secp384r1:secp521r1:x448:"
+        "ffdhe2048:ffdhe3072:ffdhe4096:ffdhe6144:ffdhe8192");
+
   return ret;
 }
 
@@ -1552,16 +1563,23 @@ int ssl_print_tmp_key(struct sslCheckOptions *options, SSL *s)
             cname = EC_curve_nid2nist(nid);
             if (!cname)
                 cname = OBJ_nid2sn(nid);
-            printf(" Curve %s DHE %d", cname, EVP_PKEY_bits(key));
+
+            if (EVP_PKEY_bits(key) < 256 || strstr(cname, "P-256")) {
+                printf(" Curve %s%s%s DHE %d", COL_RED, cname, RESET, EVP_PKEY_bits(key));
+            } else if (EVP_PKEY_bits(key) == 256) {
+                printf(" Curve %s%s%s DHE %d", COL_YELLOW, cname, RESET, EVP_PKEY_bits(key));
+            } else {
+                printf(" Curve %s DHE %d", cname, EVP_PKEY_bits(key));
+            }
             printf_xml(" curve=\"%s\" ecdhebits=\"%d\"", cname, EVP_PKEY_bits(key));
         }
 	break;
     case EVP_PKEY_X25519:
-      printf(" Curve %s25519%s DHE %d", COL_GREEN, RESET, EVP_PKEY_bits(key));
+      printf(" Curve %s25519%s DHE %d", COL_YELLOW, RESET, EVP_PKEY_bits(key));
       printf_xml(" curve=\"25519\" ecdhebits=\"%d\"", EVP_PKEY_bits(key));
       break;
     case EVP_PKEY_X448:
-      printf(" Curve %s448%s DHE %d", COL_GREEN, RESET, EVP_PKEY_bits(key));
+      printf(" Curve 448 DHE %d", EVP_PKEY_bits(key));
       printf_xml(" curve=\"448\" ecdhebits=\"%d\"", EVP_PKEY_bits(key));
       break;
     default:
@@ -2116,7 +2134,13 @@ int checkCertificate(struct sslCheckOptions *options, const SSL_METHOD *sslMetho
                                                     else if (keyBits < 128)
                                                         color = COL_YELLOW;
 
-                                                    printf("ECC Curve Name:      %s\n", ec_group_name);
+                                                    if (strstr(ec_group_name, "prime256v1")) {
+                                                        printf("ECC Curve Name:      %s%s%s\n", COL_RED,ec_group_name,RESET);
+                                                    }
+                                                    else {
+                                                        printf("ECC Curve Name:      %s\n", ec_group_name);
+                                                    }
+
                                                     printf("ECC Key Strength:    %s%d%s\n\n", color, keyBits, RESET);
                                                     printf_xml("   <pk error=\"false\" type=\"EC\" curve_name=\"%s\" bits=\"%d\" />\n", ec_group_name, keyBits);
                                                     EC_KEY_free(ec_key); ec_key = NULL;
@@ -4843,6 +4867,34 @@ int bs_append_mlkem(unsigned int variant, bs *b) {
 }
 
 
+/* Appends a SecP*MLKEM* hybrid key share (uncompressed EC point || ML-KEM ek).
+ * 'curve' must be an OpenSSL short name such as "P-256" or "P-384". */
+int bs_append_secp_mlkem_hybrid(const char *curve, unsigned int mlkem_variant, bs *b) {
+  EVP_PKEY *key = EVP_EC_gen(curve);
+  if (key == NULL) {
+    fprintf(stderr, "Failed to generate %s key.\n", curve);
+    return 0;
+  }
+
+  unsigned char *pubkey_bytes = NULL;
+  size_t pubkey_bytes_len = EVP_PKEY_get1_encoded_public_key(key, &pubkey_bytes);
+  if ((pubkey_bytes == NULL) || (pubkey_bytes_len == 0)) {
+    fprintf(stderr, "Failed to get public key bytes for %s key.\n", curve);
+    EVP_PKEY_free(key);
+    return 0;
+  }
+
+  bs_append_bytes(b, pubkey_bytes, pubkey_bytes_len);
+  OPENSSL_free(pubkey_bytes);
+  EVP_PKEY_free(key);
+
+  if (!bs_append_mlkem(mlkem_variant, b))
+    return 0;
+
+  return 1;
+}
+
+
 /* Internal function.  Use  bs_append_x25519_pubkey() and bs_append_x448_pubkey() instead. */
 void __bs_append_xstar_pubkey(bs *b, unsigned int gen_x25519) {
   unsigned char public_key[64] = {0};  /* X25519 requires 32 bytes minimum, and X448 requires 56 bytes minimum. */
@@ -5343,10 +5395,13 @@ void tlsExtensionAddSupportedGroups(unsigned int tls_version, bs *tls_extensions
 
   /* The supported groups we send is dependent on what version of TLS we're speaking.  Some groups are only defined for TLS v1.3. */
   if (tls_version == TLSv1_3) {
+    /* Include pure ML-KEM and SecP hybrids here so servers that only offer
+     * those groups can HelloRetryRequest / complete detection (issue #352).
+     * Deliberately do not bloat the default key_share for them (#331). */
     bs_append_bytes(tls_extensions, (unsigned char []) {
       0x00, 0x0a, // Extension: supported_groups (10)
-      0x00, 0x1a, // Extension Length (26)
-      0x00, 0x18, // Supported Groups List Length (24)
+      0x00, 0x24, // Extension Length (36)
+      0x00, 0x22, // Supported Groups List Length (34)
       0x00, 0x17, // secp256r1
       0x00, 0x19, // secp521r1
       0x00, 0x18, // secp384r1
@@ -5357,9 +5412,14 @@ void tlsExtensionAddSupportedGroups(unsigned int tls_version, bs *tls_extensions
       0x01, 0x02, // FFDHE4096
       0x01, 0x03, // FFDHE6144
       0x01, 0x04, // FFDHE8192
+      0x02, 0x00, // MLKEM512
+      0x02, 0x01, // MLKEM768
+      0x02, 0x02, // MLKEM1024
+      0x11, 0xeb, // SecP256r1MLKEM768
       0x11, 0xec, // X25519MLKEM768
+      0x11, 0xed, // SecP384r1MLKEM1024
       0x63, 0x99, // X25519Kyber768Draft00
-    }, 30);
+    }, 40);
   } else {
     bs_append_bytes(tls_extensions, (unsigned char []) {
       0x00, 0x0a, // Extension: supported_groups (10)
@@ -5435,6 +5495,30 @@ bs *getServerHello(int s) {
  err:
   bs_free(&server_hello);
   return NULL;
+}
+
+/* Returns the group in the key_share extension of a TLSv1.3 ServerHello or HelloRetryRequest, or 0 if there is no such extension.  Both messages start the extension with the group ID (RFC 9846, section 4.3.8). */
+uint16_t getServerHelloKeyShareGroup(bs *server_hello) {
+  /* Skip the record header (5), handshake header (4), version (2) and random (32) to reach the session ID length. */
+  size_t session_id_len = bs_get_byte(server_hello, 43);
+
+  /* Skip the session ID, ciphersuite (2) and compression method (1) to reach the extensions. */
+  size_t offset = 44 + session_id_len + 3;
+  size_t extensions_end = offset + 2 + (bs_get_byte(server_hello, offset) << 8 | bs_get_byte(server_hello, offset + 1));
+  offset += 2;
+
+  while ((offset + 4 <= extensions_end) && (offset + 4 <= bs_get_len(server_hello))) {
+    unsigned int extension_type = bs_get_byte(server_hello, offset) << 8 | bs_get_byte(server_hello, offset + 1);
+    unsigned int extension_len = bs_get_byte(server_hello, offset + 2) << 8 | bs_get_byte(server_hello, offset + 3);
+
+    /* The key_share extension is type 51. */
+    if ((extension_type == 51) && (extension_len >= 2))
+      return bs_get_byte(server_hello, offset + 4) << 8 | bs_get_byte(server_hello, offset + 5);
+
+    offset += 4 + extension_len;
+  }
+
+  return 0;
 }
 
 /* Returns a byte string (which the caller must later bs_free()) containing a TLS Client Hello message.  The 'tls_version' must be one of the TLSv1_? constants.  The specified ciphersuite list and TLS extensions will be included.  */
@@ -5694,8 +5778,8 @@ int testSupportedGroups(struct sslCheckOptions *options) {
     {0x0006, "sect233k1", 116, COL_YELLOW, NID_sect233k1, NID_TYPE_ECDHE, 0},
     {0x0007, "sect233r1", 116, COL_YELLOW, NID_sect233r1, NID_TYPE_ECDHE, 0},
     {0x0008, "sect239k1", 119, COL_YELLOW, NID_sect239k1, NID_TYPE_ECDHE, 0},
-    {0x0009, "sect283k1", 141, COL_PLAIN, NID_sect283k1, NID_TYPE_ECDHE, 0},
-    {0x000a, "sect283r1", 141, COL_PLAIN, NID_sect283r1, NID_TYPE_ECDHE, 0},
+    {0x0009, "sect283k1", 141, COL_YELLOW, NID_sect283k1, NID_TYPE_ECDHE, 0},
+    {0x000a, "sect283r1", 141, COL_YELLOW, NID_sect283r1, NID_TYPE_ECDHE, 0},
     {0x000b, "sect409k1", 204, COL_PLAIN, NID_sect409k1, NID_TYPE_ECDHE, 0},
     {0x000c, "sect409r1", 204, COL_PLAIN, NID_sect409r1, NID_TYPE_ECDHE, 0},
     {0x000d, "sect571k1", 285, COL_PLAIN, NID_sect571k1, NID_TYPE_ECDHE, 0},
@@ -5707,16 +5791,16 @@ int testSupportedGroups(struct sslCheckOptions *options) {
     {0x0013, "secp192r1", 96, COL_RED, NID_X9_62_prime192v1, NID_TYPE_ECDHE, 0},
     {0x0014, "secp224k1", 112, COL_YELLOW, NID_secp224k1, NID_TYPE_ECDHE, 0},
     {0x0015, "secp224r1", 112, COL_YELLOW, NID_secp224r1, NID_TYPE_ECDHE, 0},
-    {0x0016, "secp256k1", 128, COL_GREEN, NID_secp256k1, NID_TYPE_ECDHE, 0},  /* Marked green since this is the very well-tested Bitcoin curve. */
-    {0x0017, "secp256r1 (NIST P-256)", 128, COL_PLAIN, NID_X9_62_prime256v1, NID_TYPE_ECDHE, 0},
+    {0x0016, "secp256k1", 128, COL_YELLOW, NID_secp256k1, NID_TYPE_ECDHE, 0},
+    {0x0017, "secp256r1 (NIST P-256)", 128, COL_RED, NID_X9_62_prime256v1, NID_TYPE_ECDHE, 0},
     {0x0018, "secp384r1 (NIST P-384)", 192, COL_PLAIN, NID_secp384r1, NID_TYPE_ECDHE, 0},
     {0x0019, "secp521r1 (NIST P-521)", 260, COL_PLAIN, NID_secp521r1, NID_TYPE_ECDHE, 0},
-    {0x001a, "brainpoolP256r1", 128, COL_PLAIN, NID_brainpoolP256r1, NID_TYPE_ECDHE, 0},
+    {0x001a, "brainpoolP256r1", 128, COL_YELLOW, NID_brainpoolP256r1, NID_TYPE_ECDHE, 0},
     {0x001b, "brainpoolP384r1", 192, COL_PLAIN, NID_brainpoolP384r1, NID_TYPE_ECDHE, 0},
     {0x001c, "brainpoolP512r1", 256, COL_PLAIN, NID_brainpoolP512r1, NID_TYPE_ECDHE, 0},
-    {0x001d, "x25519", 128, COL_GREEN, -1, NID_TYPE_X25519, 32},
-    {0x001e, "x448", 224, COL_GREEN, -1, NID_TYPE_X448, 56},
-    {0x001f, "brainpoolP256r1tls13", 128, COL_PLAIN, -1, NID_TYPE_BRAINPOOL_TLS13, 0},
+    {0x001d, "x25519", 128, COL_YELLOW, -1, NID_TYPE_X25519, 32},
+    {0x001e, "x448", 224, COL_PLAIN, -1, NID_TYPE_X448, 56},
+    {0x001f, "brainpoolP256r1tls13", 128, COL_YELLOW, -1, NID_TYPE_BRAINPOOL_TLS13, 0},
     {0x0020, "brainpoolP384r1tls13", 192, COL_PLAIN, -1, NID_TYPE_BRAINPOOL_TLS13, 0},
     {0x0021, "brainpoolP512r1tls13", 256, COL_PLAIN, -1, NID_TYPE_BRAINPOOL_TLS13, 0},
     {0x0029, "curveSM2", 128, COL_RED, NID_sm2, NID_TYPE_ECDHE, 0},
@@ -5725,17 +5809,10 @@ int testSupportedGroups(struct sslCheckOptions *options) {
     {0x0102, "ffdhe4096", 150, COL_PLAIN, NID_ffdhe4096, NID_TYPE_DHE, 512},
     {0x0103, "ffdhe6144", 175, COL_PLAIN, NID_ffdhe6144, NID_TYPE_DHE, 768},
     {0x0104, "ffdhe8192", 192, COL_PLAIN, NID_ffdhe8192, NID_TYPE_DHE, 1024},
-    /* There are no demonstrated weaknesses with the pure MLKEM groups.
-     * But they've only very recently been standardised, and the implemenations
-     * haven't really been battle-proved to the extent of other groups.
-     * As such, they've flagged in yellow for now, but this should be reconsidered:
-     * - In a couple of years (2027)
-     * - If any significant weaknesses are identified
-     * - If they're considered robust by projects like OpenSSH or OpenSSL */
     {0x0200, "MLKEM512", 128, COL_YELLOW, -1, NID_TYPE_MLKEM512, 800},
-    {0x0201, "MLKEM768", 192, COL_YELLOW, -1, NID_TYPE_MLKEM768, 1184},
-    {0x0202, "MLKEM1024", 256, COL_YELLOW, -1, NID_TYPE_MLKEM1024, 1568},
-    {0x11eb, "SecP256r1MLKEM768", 192, COL_PLAIN, -1, NID_TYPE_SECP256R1MLKEM768, 1249},
+    {0x0201, "MLKEM768", 192, COL_PLAIN, -1, NID_TYPE_MLKEM768, 1184},
+    {0x0202, "MLKEM1024", 256, COL_PLAIN, -1, NID_TYPE_MLKEM1024, 1568},
+    {0x11eb, "SecP256r1MLKEM768", 192, COL_RED, -1, NID_TYPE_SECP256R1MLKEM768, 1249},
     {0x11ec, "X25519MLKEM768", 192, COL_GREEN, -1, NID_TYPE_X25519MLKEM768, 1216},
     {0x11ed, "SecP384r1MLKEM1024", 256, COL_PLAIN, -1, NID_TYPE_SECP384R1MLKEM1024, 1665},
     /* X25519Kyber768Draft00 is the pre-standard (round 3) Kyber hybrid.  IANA
@@ -5855,7 +5932,7 @@ int testSupportedGroups(struct sslCheckOptions *options) {
 
         bs_append_mlkem(1024, key_exchange);
 
-      } else if ((nid_type == NID_TYPE_X25519MLKEM768) || ((nid_type == NID_TYPE_X25519Kyber768Draft00))) {
+      } else if (nid_type == NID_TYPE_X25519MLKEM768) {
         /* Only defined for TLS v1.3. */
         if (tls_version != TLSv1_3)
           continue;
@@ -5863,40 +5940,32 @@ int testSupportedGroups(struct sslCheckOptions *options) {
         bs_append_mlkem(768, key_exchange);
         bs_append_x25519_pubkey(key_exchange);
 
+      } else if (nid_type == NID_TYPE_X25519Kyber768Draft00) {
+        /* Only defined for TLS v1.3. */
+        if (tls_version != TLSv1_3)
+          continue;
+
+        /* Unlike X25519MLKEM768, the X25519 share comes first here, followed by
+         * the Kyber768 public key (draft-tls-westerbaan-xyber768d00, section 3).
+         * An ML-KEM-768 encapsulation key has the same encoding as a Kyber768
+         * public key. */
+        bs_append_x25519_pubkey(key_exchange);
+        bs_append_mlkem(768, key_exchange);
+
       } else if ((nid_type == NID_TYPE_SECP256R1MLKEM768) || (nid_type == NID_TYPE_SECP384R1MLKEM1024)) {
         /* Only defined for TLS v1.3. */
         if (tls_version != TLSv1_3)
           continue;
 
-        /* Set the curve and MLKEM variable appropriately. */
-        char *curve = "P-256";
-        int mlkem_variant = 768;
+        const char *curve = "P-256";
+        unsigned int mlkem_variant = 768;
         if (nid_type == NID_TYPE_SECP384R1MLKEM1024) {
-          curve = "SecP384r1";
+          curve = "P-384";
           mlkem_variant = 1024;
         }
 
-        /* Generate the key. */
-        EVP_PKEY *key = EVP_EC_gen(curve);
-        if (key == NULL) {
-          fprintf(stderr, "Failed to generate %s key.\n", curve);
+        if (!bs_append_secp_mlkem_hybrid(curve, mlkem_variant, key_exchange))
           continue;
-        }
-
-        /* Extract the public key. */
-        unsigned char *pubkey_bytes = NULL;
-        size_t pubkey_bytes_len = EVP_PKEY_get1_encoded_public_key(key, &pubkey_bytes);
-        if ((pubkey_bytes == NULL) || (pubkey_bytes_len <= 0)) {
-          EVP_PKEY_free(key); key = NULL;
-          fprintf(stderr, "Failed to get public key bytes for %s key.\n", curve);
-          continue;
-        }
-
-        bs_append_bytes(key_exchange, pubkey_bytes, pubkey_bytes_len);
-        bs_append_mlkem(mlkem_variant, key_exchange);
-
-        OPENSSL_free(pubkey_bytes); pubkey_bytes = NULL;
-        EVP_PKEY_free(key); key = NULL;
 
       } else if (nid_type == NID_TYPE_BRAINPOOL_TLS13) {
         /* Only defined for TLS v1.3. */
@@ -6110,6 +6179,14 @@ int testSupportedGroups(struct sslCheckOptions *options) {
           CLOSE(s);
           continue;
         }
+      } else {
+        /* Some servers (such as wolfSSL before v5.9.4) answer a group they do not support with a HelloRetryRequest for a different one, instead of an alert.  A HelloRetryRequest with no key_share extension only asks for a cookie, so that is not a rejection of the group. */
+        uint16_t server_group_id = getServerHelloKeyShareGroup(tls_record);
+        if ((server_group_id != 0) && (server_group_id != group_id)) {
+          bs_free(&tls_record);
+          CLOSE(s);
+          continue;
+        }
       }
 
       bs_free(&tls_record);
@@ -6177,7 +6254,7 @@ int testSignatureAlgorithms(struct sslCheckOptions *options) {
     {0x0303, "ecdsa_sha224", COL_YELLOW},
     {0x0401, "rsa_pkcs1_sha256", COL_PLAIN},
     {0x0402, "dsa_sha256", COL_RED},
-    {0x0403, "ecdsa_secp256r1_sha256", COL_PLAIN},
+    {0x0403, "ecdsa_secp256r1_sha256", COL_RED},
     {0x0501, "rsa_pkcs1_sha384", COL_PLAIN},
     {0x0502, "dsa_sha384", COL_RED},
     {0x0503, "ecdsa_secp384r1_sha384", COL_PLAIN},
@@ -6187,8 +6264,8 @@ int testSignatureAlgorithms(struct sslCheckOptions *options) {
     {0x0804, "rsa_pss_rsae_sha256", COL_PLAIN},
     {0x0805, "rsa_pss_rsae_sha384", COL_PLAIN},
     {0x0806, "rsa_pss_rsae_sha512", COL_PLAIN},
-    {0x0807, "ed25519", COL_GREEN},
-    {0x0808, "ed448", COL_GREEN},
+    {0x0807, "ed25519", COL_YELLOW},
+    {0x0808, "ed448", COL_PLAIN},
     {0x0809, "rsa_pss_pss_sha256", COL_PLAIN},
     {0x080a, "rsa_pss_pss_sha384", COL_PLAIN},
     {0x080b, "rsa_pss_pss_sha512", COL_PLAIN},
