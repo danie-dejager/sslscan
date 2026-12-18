@@ -1,5 +1,5 @@
 Name:           sslscan
-Version:        2.2.4
+Version:        2.2.5
 Release:        1%{?dist}
 Summary:        Security assessment tool for SSL/TLS
 
@@ -65,5 +65,6 @@ make install DESTDIR=%{buildroot} BINPATH=%{_bindir}/ MANPATH=%{_mandir}/
 %{_mandir}/man1/sslscan.1*
 
 %changelog
-* Wed Nov 18 2026 Package Maintainer - 2.2.4-1
+* Fri Dec 18 2026 Danie de Jager - 2.2.5-1
+* Wed Nov 18 2026 Danie de Jager - 2.2.4-1
 - Initial RPM packaging
